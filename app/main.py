@@ -23,6 +23,8 @@ from .models import (
     PieceBatchCreate,
     PieceCreate,
     PiecesOut,
+    ProbeTrialOut,
+    ProbeTrialRequest,
 )
 from .service import KilnService
 
@@ -40,8 +42,12 @@ DESCRIPTION = """
   且入窑后仍有共用温度。
 - 任何拒绝都会完整保留原有装窑记录。
 - 查询同时给出已装件、使总件数最多的补装名单与补装后的共用温区。
+- 备用探头可做**只读试算**：提交参比修正值与同温比对（0.1℃ 整数），
+  求在用探头最紧修正区间，并按当前装窑版本的共用温区给出整度读数范围，
+  全程不写库、不递增版本。
 
-**演示步骤**：`POST /pieces` 登记 → `POST /kiln/load` 确认入窑 → `GET /kiln` 查看状态与补装建议。
+**演示步骤**：`POST /pieces` 登记 → `POST /kiln/load` 确认入窑 → `GET /kiln` 查看状态与补装建议；
+换备用探头后用 `POST /kiln/probe-trial` 试算可用读数范围。
 """
 
 PieceBody = PieceCreate | PieceBatchCreate | list[PieceCreate]
@@ -68,6 +74,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             {"name": "陶件", "description": "陶件登记与查询"},
             {"name": "装窑", "description": "确认入窑、容量与重置"},
             {"name": "查询", "description": "装窑状态与补装建议"},
+            {"name": "探头试算", "description": "备用探头修正区间与读数范围只读试算"},
             {"name": "系统", "description": "健康检查"},
         ],
     )
@@ -210,6 +217,82 @@ def create_app(db_path: str | None = None) -> FastAPI:
     )
     def reset_kiln() -> KilnOut:
         return service.reset()
+
+    @app.post(
+        "/kiln/probe-trial",
+        response_model=ProbeTrialOut,
+        tags=["探头试算"],
+        summary="备用探头只读试算：最紧修正区间 + 整度读数范围（不写库）",
+        responses={
+            200: {
+                "description": "试算完成；status 区分 ok / unbounded / contradiction / "
+                "empty_kiln / no_usable_reading"
+            }
+        },
+    )
+    def probe_trial(
+        body: Annotated[
+            ProbeTrialRequest,
+            Body(
+                openapi_examples={
+                    "normal": {
+                        "summary": "两条比对收紧修正区间",
+                        "value": {
+                            "active_probe": "PROBE-SPARE-02",
+                            "reference_probe": "PROBE-REF-01",
+                            "reference_correction": 3,
+                            "comparisons": [
+                                {
+                                    "active_reading": 1203,
+                                    "reference_reading": 1200,
+                                    "diff_min": 2,
+                                    "diff_max": 5,
+                                },
+                                {
+                                    "active_reading": 1186,
+                                    "reference_reading": 1185,
+                                    "diff_min": -1,
+                                    "diff_max": 3,
+                                },
+                            ],
+                        },
+                    },
+                    "no_comparison": {
+                        "summary": "无比对 -> 无法定界",
+                        "value": {
+                            "active_probe": "PROBE-SPARE-02",
+                            "reference_probe": "PROBE-REF-01",
+                            "reference_correction": 0,
+                            "comparisons": [],
+                        },
+                    },
+                    "contradiction": {
+                        "summary": "比对矛盾（下界高于上界）",
+                        "value": {
+                            "active_probe": "PROBE-SPARE-02",
+                            "reference_probe": "PROBE-REF-01",
+                            "reference_correction": 0,
+                            "comparisons": [
+                                {
+                                    "active_reading": 1203,
+                                    "reference_reading": 1200,
+                                    "diff_min": 2,
+                                    "diff_max": 5,
+                                },
+                                {
+                                    "active_reading": 1212,
+                                    "reference_reading": 1210,
+                                    "diff_min": -5,
+                                    "diff_max": -2,
+                                },
+                            ],
+                        },
+                    },
+                }
+            ),
+        ],
+    ) -> ProbeTrialOut:
+        return service.probe_trial(body)
 
     return app
 

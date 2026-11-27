@@ -6,9 +6,14 @@ from . import repository
 from .domain import (
     MAX_PIECES,
     BackfillPlan,
+    BoundEvidence,
     PieceRecord,
+    ProbeComparison,
+    ProbeTrialResult,
+    ReadingBoundary,
     SlotUsage,
     common_temperature,
+    evaluate_probe_trial,
     plan_backfill,
     slot_usage,
     validate_load,
@@ -16,11 +21,15 @@ from .domain import (
 from .exceptions import CapacityConflict
 from .models import (
     BatchPiecesOut,
+    BoundEvidenceOut,
     KilnOut,
     LoadResult,
     PieceCreate,
     PieceOut,
     PiecesOut,
+    ProbeTrialOut,
+    ProbeTrialRequest,
+    ReadingBoundaryOut,
     RecommendationOut,
     TemperatureRange,
     TestTileOut,
@@ -239,6 +248,71 @@ class KilnService:
         return PiecesOut(
             registered_piece_count=total,
             pieces=[_piece_out(p, first_ids) for p in pieces],
+        )
+
+    # -------------------------------------------------------------- 探头试算
+    def probe_trial(self, request: ProbeTrialRequest) -> ProbeTrialOut:
+        """只读试算：不写库、不递增版本；同一快照内读取版本与实装件。"""
+        with self.db.snapshot() as conn:
+            _capacity, revision = repository.read_kiln(conn)
+            loaded = repository.read_pieces(conn, loaded=True)
+        comparisons = [
+            ProbeComparison(
+                index=i,
+                active_reading=item.active_reading,
+                reference_reading=item.reference_reading,
+                diff_min=item.diff_min,
+                diff_max=item.diff_max,
+            )
+            for i, item in enumerate(request.comparisons, start=1)
+        ]
+        result: ProbeTrialResult = evaluate_probe_trial(
+            revision=revision,
+            loaded_pieces=loaded,
+            comparisons=comparisons,
+            reference_correction=request.reference_correction,
+        )
+        return self._build_trial_out(request, result)
+
+    @staticmethod
+    def _evidence_out(evidence: tuple[BoundEvidence, ...]) -> list[BoundEvidenceOut]:
+        return [
+            BoundEvidenceOut(
+                comparison_index=e.comparison_index,
+                bound_kind=e.bound_kind,
+                diff_value=e.diff_value,
+                correction_bound=e.correction_bound,
+            )
+            for e in evidence
+        ]
+
+    def _boundary_out(self, boundary: ReadingBoundary | None) -> ReadingBoundaryOut | None:
+        if boundary is None:
+            return None
+        return ReadingBoundaryOut(
+            value=boundary.value,
+            limiting_piece_ids=list(boundary.limiting_piece_ids),
+            limiting_evidence=self._evidence_out(boundary.limiting_evidence),
+        )
+
+    def _build_trial_out(
+        self, request: ProbeTrialRequest, result: ProbeTrialResult
+    ) -> ProbeTrialOut:
+        return ProbeTrialOut(
+            status=result.status,
+            message=result.message,
+            revision=result.revision,
+            active_probe=request.active_probe,
+            reference_probe=request.reference_probe,
+            reference_correction=request.reference_correction,
+            comparison_count=result.comparison_count,
+            common_temperature=_range(result.common_temperature),
+            correction_min=result.correction_min,
+            correction_max=result.correction_max,
+            lower_evidence=self._evidence_out(result.lower_evidence),
+            upper_evidence=self._evidence_out(result.upper_evidence),
+            reading_min=self._boundary_out(result.reading_min),
+            reading_max=self._boundary_out(result.reading_max),
         )
 
 
